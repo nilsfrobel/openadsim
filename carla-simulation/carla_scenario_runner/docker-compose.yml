@@ -41,7 +41,7 @@ services:
           scenarios_dir:=$${SCENARIOS_DIR}
     volumes:
       - ../../utils/scenario-checker/scenario_checker.py:/scenario_checker.py:ro
-      - ../../scenarios:/scenarios
+      - ${SCENARIOS_HOST_DIRECTORY:-../../scenarios}:/scenarios
 
   carla-scenario-runner-ros-manual-testing:
     profiles:
@@ -77,15 +77,23 @@ services:
       service: carla-scenario-runner-ros
     environment:
       SCENARIO_FILE: ${SCENARIO_FILE}
+      RESULTS_HOST_DIRECTORY: ${RESULTS_HOST_DIRECTORY:-}
     command:
       - /bin/bash
       - -ic
       - |
         set -e
         python3 /scenario_checker.py validate-runtime "/$${SCENARIO_FILE}"
+        RESULT_OPTIONS=()
+        if [ -n "$${RESULTS_HOST_DIRECTORY}" ]; then
+          RESULT_OPTIONS=(--json --outputDir /results)
+        fi
         exec python3 -u "$${SCENARIO_RUNNER_PATH}/scenario_runner.py" \
           --host "$${CARLA_HOST}" \
           --openscenario /$${SCENARIO_FILE} \
           --output \
           --rtFactor 1.0 \
-          --waitForEgo
+          --waitForEgo \
+          "$${RESULT_OPTIONS[@]}"
+    volumes:
+      - ${RESULTS_HOST_DIRECTORY:-../../scenarios}:/results
