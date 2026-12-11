@@ -41,22 +41,27 @@ services:
     image: ghcr.io/openads-project/monitoring:v26.10.20
     environment:
       SCENARIO_FILE: ${SCENARIO_FILE:-}
+      BAG_NAME: ${BAG_NAME:-}
     command:
       - /bin/bash
       - -ic
       - |
         set -e
         ros2 topic echo --once /planning/lanelet2_route_planning/route > /dev/null
-        SCENARIO_NAME="$$(basename "$${SCENARIO_FILE:-manual}" .xosc)"
-        if [ -z "$$SCENARIO_NAME" ] || [ "$$SCENARIO_NAME" = "." ]; then
-          SCENARIO_NAME="manual"
+        if [ -n "$${BAG_NAME}" ]; then
+          BAG_PATH="/tmp/rosbags/$${BAG_NAME}"
+        else
+          SCENARIO_NAME="$$(basename "$${SCENARIO_FILE:-manual}" .xosc)"
+          if [ -z "$$SCENARIO_NAME" ] || [ "$$SCENARIO_NAME" = "." ]; then
+            SCENARIO_NAME="manual"
+          fi
+          TARGET_DIR="/tmp/rosbags/$${SCENARIO_NAME}"
+          mkdir -p "$$TARGET_DIR"
+          BAG_PATH="$$TARGET_DIR/rosbag2_$$(date +%Y_%m_%d-%H_%M_%S)"
         fi
-        TARGET_DIR="/tmp/rosbags/$${SCENARIO_NAME}"
-        mkdir -p "$$TARGET_DIR"
-        BAG_NAME="rosbag2_$$(date +%Y_%m_%d-%H_%M_%S)"
         exec ros2 bag record \
           --storage mcap \
-          --output "$$TARGET_DIR/$$BAG_NAME" \
+          --output "$$BAG_PATH" \
           --use-sim-time \
           --topics \
           /rosout \
@@ -74,4 +79,4 @@ services:
           /understanding/autoware_multi_object_tracker/object_list \
           /understanding/lanelet2_object_list_prediction/object_list
     volumes:
-      - ../../${BAG_DIRECTORY:-openadstack/monitoring/volume}:/tmp/rosbags
+      - ${BAG_HOST_DIRECTORY:-../../${BAG_DIRECTORY:-openadstack/monitoring/volume}}:/tmp/rosbags
