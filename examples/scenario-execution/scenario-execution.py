@@ -29,11 +29,15 @@ DELAY_PATTERN = re.compile(r"^[0-9]+(?:[.][0-9]+)?$")
 
 SCRIPT_MANAGED_ENV_NAMES = {
     "BAG_DIRECTORY",
+    "BAG_HOST_DIRECTORY",
+    "BAG_NAME",
     "DATA_DIRECTORY",
     "LANELET_RELOAD",
     "OP_DIRECTORY",
+    "RESULTS_HOST_DIRECTORY",
     "SCENARIO_FILE",
     "SCENARIO_NAME",
+    "SCENARIOS_HOST_DIRECTORY",
 }
 DERIVED_ENV_NAMES = SCRIPT_MANAGED_ENV_NAMES | {
     "CUSTOM_LANELET",
@@ -332,6 +336,41 @@ class ScenarioExecutor:
         self.base_environment = os.environ.copy()
         self.base_environment.update(config.environment)
         self.pulled_profile_sets: set[frozenset[str]] = set()
+        self.output_directory = (
+            resolve_path(args.output_dir) if args.output_dir else None
+        )
+        if self.output_directory:
+            for name, value in (
+                ("DOCKER_UID", os.getuid()),
+                ("DOCKER_GID", os.getgid()),
+            ):
+                if not self.base_environment.get(name):
+                    self.base_environment[name] = str(value)
+
+    def compose_command(self) -> list[str]:
+        """Return the docker compose command used for every call of the script.
+
+        Returns COMPOSE_COMMAND, followed by ``-p NAME`` when --project-name is
+        given. Does not raise.
+        """
+        command = list(COMPOSE_COMMAND)
+        if self.args.project_name:
+            command.extend(["-p", self.args.project_name])
+        return command
+
+    def check_output_directory(self) -> None:
+        """Check that the --output-dir folder does not exist or is empty.
+
+        Returns nothing. Raises ScenarioExecutionError if the path exists and is
+        not a folder or is a folder with content.
+        """
+        assert self.output_directory is not None
+        if self.output_directory.exists() and (
+            not self.output_directory.is_dir() or any(self.output_directory.iterdir())
+        ):
+            raise ScenarioExecutionError(
+                f"Output directory must not exist or be empty: {self.output_directory}"
+            )
 
     def resolve_profiles(
         self, environment: dict[str, str], scenario_label: str
@@ -386,7 +425,7 @@ class ScenarioExecutor:
         stderr=None,
     ) -> subprocess.CompletedProcess:
         return run_command(
-            [*COMPOSE_COMMAND, *arguments],
+            [*self.compose_command(), *arguments],
             environment,
             check=check,
             stdout=stdout,
@@ -534,26 +573,33 @@ class ScenarioExecutor:
         return "automatic map selection (LANELET_RELOAD=true)"
 
     def prepare_output(self, scenario_name: str, environment: dict[str, str]) -> None:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        output_root = ROOT_DIR / "examples/scenario-execution/scenario-data"
-        directory_name = f"{scenario_name}__{timestamp}"
-        data_directory = output_root / directory_name
-        collision_index = 2
-        while True:
-            try:
-                data_directory.mkdir(parents=True)
-                break
-            except FileExistsError:
-                data_directory = output_root / f"{directory_name}-{collision_index}"
-                collision_index += 1
+        if self.output_directory:
+            self.output_directory.mkdir(parents=True, exist_ok=True)
+            data_directory = self.output_directory
+        else:
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            output_root = ROOT_DIR / "examples/scenario-execution/scenario-data"
+            directory_name = f"{scenario_name}__{timestamp}"
+            data_directory = output_root / directory_name
+            collision_index = 2
+            while True:
+                try:
+                    data_directory.mkdir(parents=True)
+                    break
+                except FileExistsError:
+                    data_directory = output_root / f"{directory_name}-{collision_index}"
+                    collision_index += 1
 
-        data_directory = data_directory.relative_to(ROOT_DIR)
+            data_directory = data_directory.relative_to(ROOT_DIR)
         environment["DATA_DIRECTORY"] = data_directory.as_posix()
         environment["BAG_DIRECTORY"] = ""
+        environment["BAG_HOST_DIRECTORY"] = ""
         environment["OP_DIRECTORY"] = (data_directory / "op").as_posix()
         if self.record_bag:
             environment["BAG_DIRECTORY"] = (data_directory / "bags").as_posix()
             (ROOT_DIR / environment["BAG_DIRECTORY"]).mkdir()
+            if self.output_directory:
+                environment["BAG_HOST_DIRECTORY"] = environment["BAG_DIRECTORY"]
         if self.args.op_conversion:
             (ROOT_DIR / environment["OP_DIRECTORY"]).mkdir(parents=True, exist_ok=True)
 
@@ -572,7 +618,7 @@ class ScenarioExecutor:
         compose_log: Path,
     ) -> int:
         command = [
-            *COMPOSE_COMMAND,
+            *self.compose_command(),
             "up",
             "--abort-on-container-exit",
             "--exit-code-from",
@@ -583,7 +629,7 @@ class ScenarioExecutor:
         LOGGER.info(
             "%s Started | compose_log=%s",
             scenario_label,
-            repo_relative(compose_log),
+            compose_log if self.output_directory else repo_relative(compose_log),
         )
 
         try:
@@ -708,6 +754,10 @@ class ScenarioExecutor:
         environment["SCENARIO_NAME"] = Path(
             scenario_relative.removesuffix(".xosc")
         ).name
+        environment["BAG_NAME"] = self.args.bag_name or ""
+        environment["BAG_HOST_DIRECTORY"] = ""
+        environment["SCENARIOS_HOST_DIRECTORY"] = ""
+        environment["RESULTS_HOST_DIRECTORY"] = ""
         snapshot_names = (
             set(self.config.environment) | set(overrides) | DERIVED_ENV_NAMES
         )
@@ -794,33 +844,53 @@ class ScenarioExecutor:
             r"\s", "", self.base_environment.get("COMPOSE_PROFILES", "")
         )
 
-        scenario_folder = resolve_path(self.args.scenario_folder)
-        if not scenario_folder.is_dir():
-            raise ScenarioExecutionError(
-                f"Scenario folder not found: {scenario_folder}"
-            )
+        if self.args.scenario:
+            scenario_file = resolve_path(self.args.scenario)
+            if not scenario_file.is_file():
+                raise ScenarioExecutionError(f"Scenario file not found: {scenario_file}")
+            if self.output_directory:
+                self.check_output_directory()
 
-        LOGGER.info(
-            "Execution config | config=%s | base_profiles=%s | folder=%s | "
-            "filter=%s | delay=%ss | bag_recording=%s | .env=disabled",
-            self.config_path,
-            base_profiles,
-            scenario_folder,
-            self.args.scenario_filter,
-            self.args.wait_seconds,
-            "enabled" if self.record_bag else "disabled",
-        )
+            LOGGER.info(
+                "Execution config | config=%s | base_profiles=%s | scenario=%s | "
+                "output_dir=%s | bag_recording=%s | .env=disabled",
+                self.config_path,
+                base_profiles,
+                scenario_file,
+                self.output_directory or "default",
+                "enabled" if self.record_bag else "disabled",
+            )
+        else:
+            scenario_folder = resolve_path(self.args.scenario_folder)
+            if not scenario_folder.is_dir():
+                raise ScenarioExecutionError(
+                    f"Scenario folder not found: {scenario_folder}"
+                )
+
+            LOGGER.info(
+                "Execution config | config=%s | base_profiles=%s | folder=%s | "
+                "filter=%s | delay=%ss | bag_recording=%s | .env=disabled",
+                self.config_path,
+                base_profiles,
+                scenario_folder,
+                self.args.scenario_filter,
+                self.args.wait_seconds,
+                "enabled" if self.record_bag else "disabled",
+            )
         LOGGER.info(
             "Precedence | environment=scenario rules > config env > host env | "
             "map=MAP/CUSTOM_OPENDRIVE > LogicFile"
         )
 
-        LOGGER.info("Searching for matching OpenSCENARIO files")
-        scenarios = self.discover_scenarios(scenario_folder)
-        if not scenarios:
-            LOGGER.warning("No matching scenarios found")
-            return 1
-        LOGGER.info("Discovered %s scenarios", len(scenarios))
+        if self.args.scenario:
+            scenarios = [scenario_file]
+        else:
+            LOGGER.info("Searching for matching OpenSCENARIO files")
+            scenarios = self.discover_scenarios(scenario_folder)
+            if not scenarios:
+                LOGGER.warning("No matching scenarios found")
+                return 1
+            LOGGER.info("Discovered %s scenarios", len(scenarios))
 
         failures: list[tuple[Path, str]] = []
         xhost_enabled = False
@@ -952,18 +1022,52 @@ Examples:
     parser.add_argument(
         "-d",
         "--scenario-folder",
-        default=DEFAULT_SCENARIO_FOLDER,
         metavar="SCENARIO_FOLDER_PATH",
         help=f"scenario root (default: {DEFAULT_SCENARIO_FOLDER})",
     )
     parser.add_argument(
         "-f",
         "--scenario-filter",
-        default=DEFAULT_SCENARIO_FILTER,
         metavar="SCENARIO_FILTER",
         help=f"filename glob (default: {DEFAULT_SCENARIO_FILTER!r})",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--scenario",
+        metavar="FILE",
+        help="run only this OpenSCENARIO file (not with -d or -f)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        metavar="DIR",
+        help=(
+            "write the run into DIR instead of scenario-data; DIR must not exist "
+            "or be empty (only with --scenario)"
+        ),
+    )
+    parser.add_argument(
+        "--bag-name",
+        metavar="NAME",
+        help="write the bag to bags/NAME/ (only with -b or -o)",
+    )
+    parser.add_argument(
+        "--project-name",
+        metavar="NAME",
+        help="Compose project name for every docker compose call",
+    )
+    args = parser.parse_args()
+    if args.scenario and (
+        args.scenario_folder is not None or args.scenario_filter is not None
+    ):
+        parser.error("--scenario cannot be combined with -d or -f")
+    if args.output_dir and not args.scenario:
+        parser.error("--output-dir requires --scenario")
+    if args.bag_name and not (args.record_bag or args.op_conversion):
+        parser.error("--bag-name requires -b or -o")
+    if args.scenario_folder is None:
+        args.scenario_folder = DEFAULT_SCENARIO_FOLDER
+    if args.scenario_filter is None:
+        args.scenario_filter = DEFAULT_SCENARIO_FILTER
+    return args
 
 
 def configure_logging() -> None:
