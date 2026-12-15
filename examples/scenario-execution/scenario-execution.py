@@ -29,15 +29,12 @@ DELAY_PATTERN = re.compile(r"^[0-9]+(?:[.][0-9]+)?$")
 
 SCRIPT_MANAGED_ENV_NAMES = {
     "BAG_DIRECTORY",
-    "BAG_HOST_DIRECTORY",
     "BAG_NAME",
     "DATA_DIRECTORY",
     "LANELET_RELOAD",
     "OP_DIRECTORY",
-    "RESULTS_HOST_DIRECTORY",
     "SCENARIO_FILE",
     "SCENARIO_NAME",
-    "SCENARIOS_HOST_DIRECTORY",
 }
 DERIVED_ENV_NAMES = SCRIPT_MANAGED_ENV_NAMES | {
     "CUSTOM_LANELET",
@@ -46,7 +43,6 @@ DERIVED_ENV_NAMES = SCRIPT_MANAGED_ENV_NAMES | {
 }
 RUNTIME_ARGUMENT_NAMES = {"SCENARIO_FILTER", "TIME_BETWEEN_EXECUTIONS"}
 RESULT_FORMAT_VERSION = 1
-SUCCESS_STATUSES = ("completed", "criteria_failed")
 LOGGER = logging.getLogger("scenario-execution")
 
 
@@ -585,7 +581,7 @@ class ScenarioExecutor:
     def prepare_output(self, scenario_name: str, environment: dict[str, str]) -> None:
         if self.output_directory:
             self.output_directory.mkdir(parents=True, exist_ok=True)
-            data_directory = self.output_directory
+            data_directory = Path(repo_relative(self.output_directory))
         else:
             timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             output_root = ROOT_DIR / "examples/scenario-execution/scenario-data"
@@ -603,13 +599,11 @@ class ScenarioExecutor:
             data_directory = data_directory.relative_to(ROOT_DIR)
         environment["DATA_DIRECTORY"] = data_directory.as_posix()
         environment["BAG_DIRECTORY"] = ""
-        environment["BAG_HOST_DIRECTORY"] = ""
         environment["OP_DIRECTORY"] = (data_directory / "op").as_posix()
+        (ROOT_DIR / data_directory / "runner").mkdir()
         if self.record_bag:
             environment["BAG_DIRECTORY"] = (data_directory / "bags").as_posix()
             (ROOT_DIR / environment["BAG_DIRECTORY"]).mkdir()
-            if self.output_directory:
-                environment["BAG_HOST_DIRECTORY"] = environment["BAG_DIRECTORY"]
         if self.args.op_conversion:
             (ROOT_DIR / environment["OP_DIRECTORY"]).mkdir(parents=True, exist_ok=True)
 
@@ -753,6 +747,94 @@ class ScenarioExecutor:
             environment,
         )
 
+    def import_scenario(
+        self, scenario_file: Path, run_folder: Path, scenario_label: str
+    ) -> tuple[Path, dict[str, object]]:
+        """Import the scenario with the scenario checker into the run folder.
+
+        The checker writes an adapted copy with its default settings into
+        <run folder>/scenario/<name>/. Returns the adapted copy and the import
+        record for result.json (folder relative to the run folder, actions,
+        warnings). Raises ScenarioExecutionError if the checker fails or its
+        output cannot be read.
+        """
+        require_file(SCENARIO_CHECKER, "scenario checker")
+        command = [
+            sys.executable,
+            str(SCENARIO_CHECKER),
+            "import",
+            str(scenario_file),
+            "--output-root",
+            str(run_folder / "scenario"),
+            "--name",
+            scenario_file.stem,
+            "--repo-root",
+            str(ROOT_DIR),
+            "--json",
+        ]
+        completed = run_command(
+            command,
+            os.environ.copy(),
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            payload = json.loads(completed.stdout or "{}")
+        except json.JSONDecodeError as error:
+            message = (completed.stderr or b"").decode(errors="replace").strip()
+            raise ScenarioExecutionError(
+                f"Scenario checker returned invalid output: {message}"
+            ) from error
+        if completed.returncode or not payload.get("valid"):
+            errors = payload.get("errors") or ["unknown error"]
+            raise ScenarioExecutionError("Scenario import failed: " + "; ".join(errors))
+        if not payload.get("scenario_file"):
+            raise ScenarioExecutionError("Scenario checker returned no imported scenario")
+
+        warnings = payload.get("warnings", [])
+        for warning in warnings:
+            LOGGER.warning("%s Scenario import: %s", scenario_label, warning)
+        imported_file = resolve_path(payload["scenario_file"])
+        require_file(imported_file, "imported scenario")
+        record = {
+            "directory": run_relative(imported_file.parent, run_folder),
+            "actions": payload.get("actions", []),
+            "warnings": warnings,
+        }
+        return imported_file, record
+
+    def mount_scenario(
+        self, scenario_file: Path, run_folder: Path, environment: dict[str, str]
+    ) -> None:
+        """Set SCENARIO_FILE to the path the scenario runner reads.
+
+        A scenario in the run folder (imported with --import) is read through the
+        runner's /run mount of the run folder: SCENARIO_FILE becomes
+        run/<path in the run folder>. A scenario below OPENADSIM/scenarios keeps
+        its repository-relative path. Returns nothing. Raises
+        ScenarioExecutionError for any other scenario (it needs --import) and for
+        a scenario in the run folder that needs a custom OpenDRIVE or Lanelet2
+        map.
+        """
+        scenario_file = scenario_file.resolve()
+        if scenario_file.is_relative_to(run_folder.resolve()):
+            if environment.get("CUSTOM_OPENDRIVE") or environment.get("CUSTOM_LANELET"):
+                raise ScenarioExecutionError(
+                    "Imported scenarios support only prebuilt CARLA maps: "
+                    f"{scenario_file}"
+                )
+            environment["SCENARIO_FILE"] = "run/" + run_relative(
+                scenario_file, run_folder.resolve()
+            )
+            return
+        if scenario_file.is_relative_to(ROOT_DIR / "scenarios"):
+            environment["SCENARIO_FILE"] = repo_relative(scenario_file)
+            return
+        raise ScenarioExecutionError(
+            f"Scenarios outside the scenarios folder need --import: {scenario_file}"
+        )
+
     def find_bag(self, environment: dict[str, str], run_folder: Path) -> str | None:
         """Find the complete bag of a run.
 
@@ -778,16 +860,9 @@ class ScenarioExecutor:
         """Write result.json into the run folder.
 
         result holds the fields from format_version to import; bag and files are
-        added here. With --compose-log on-failure, compose.log is deleted first
-        if the status is completed or criteria_failed. Returns the path of
-        result.json. Raises OSError if a file cannot be deleted or written.
+        added here. Returns the path of result.json. Raises OSError if the file
+        cannot be written.
         """
-        if (
-            self.args.compose_log == "on-failure"
-            and result["status"] in SUCCESS_STATUSES
-        ):
-            (run_folder / "compose.log").unlink(missing_ok=True)
-
         result_file = run_folder / "result.json"
         result["bag"] = self.find_bag(environment, run_folder)
         result["files"] = sorted(
@@ -815,9 +890,6 @@ class ScenarioExecutor:
             scenario_relative.removesuffix(".xosc")
         ).name
         environment["BAG_NAME"] = self.args.bag_name or ""
-        environment["BAG_HOST_DIRECTORY"] = ""
-        environment["SCENARIOS_HOST_DIRECTORY"] = ""
-        environment["RESULTS_HOST_DIRECTORY"] = ""
         snapshot_names = (
             set(self.config.environment) | set(overrides) | DERIVED_ENV_NAMES
         )
@@ -842,9 +914,13 @@ class ScenarioExecutor:
         error: str | None = None
         runner_exit_code: int | None = None
         map_value: str | None = None
+        executed_file = scenario_file
+        import_record: dict[str, object] | None = None
         try:
             self.prepare_output(environment["SCENARIO_NAME"], environment)
-            run_folder = ROOT_DIR / environment["DATA_DIRECTORY"]
+            run_folder = self.output_directory or (
+                ROOT_DIR / environment["DATA_DIRECTORY"]
+            )
 
             profile_set = frozenset(profiles)
             if self.args.pull_images and profile_set not in self.pulled_profile_sets:
@@ -852,7 +928,16 @@ class ScenarioExecutor:
                 self.compose(["pull"], environment)
                 self.pulled_profile_sets.add(profile_set)
 
-            map_selection = self.resolve_map(scenario_file, environment)
+            if self.args.import_scenario:
+                executed_file, import_record = self.import_scenario(
+                    scenario_file, run_folder, scenario_label
+                )
+                LOGGER.info(
+                    "%s Imported: %s",
+                    scenario_label,
+                    run_relative(executed_file, run_folder),
+                )
+            map_selection = self.resolve_map(executed_file, environment)
             if environment.get("MAP"):
                 map_value = environment["MAP"]
             elif environment.get("CUSTOM_OPENDRIVE"):
@@ -860,11 +945,12 @@ class ScenarioExecutor:
                     ROOT_DIR / environment["CUSTOM_OPENDRIVE"], run_folder
                 )
             lanelet_description = self.resolve_lanelet(
-                scenario_file, map_selection, environment
+                executed_file, map_selection, environment
             )
-            validate_scenario_compatibility(scenario_file, environment)
+            self.mount_scenario(executed_file, run_folder, environment)
+            validate_scenario_compatibility(executed_file, environment)
             environment_file = self.save_environment(environment, snapshot_names)
-            compose_log = ROOT_DIR / environment["DATA_DIRECTORY"] / "compose.log"
+            compose_log = run_folder / "compose.log"
 
             LOGGER.info("%s Map: %s", scenario_label, map_selection.description)
             LOGGER.info("%s Lanelet2: %s", scenario_label, lanelet_description)
@@ -919,7 +1005,7 @@ class ScenarioExecutor:
                 result: dict[str, object] = {
                     "format_version": RESULT_FORMAT_VERSION,
                     "scenario": run_relative(scenario_file, run_folder),
-                    "executed_scenario": run_relative(scenario_file, run_folder),
+                    "executed_scenario": run_relative(executed_file, run_folder),
                     "status": status,
                     "error": error,
                     "runner_exit_code": runner_exit_code,
@@ -927,7 +1013,7 @@ class ScenarioExecutor:
                     "started_at": started_at.isoformat(timespec="seconds"),
                     "duration_sec": round(time.monotonic() - started, 3),
                     "map": map_value,
-                    "import": None,
+                    "import": import_record,
                 }
                 try:
                     self.write_result(run_folder, environment, result, scenario_label)
@@ -1164,12 +1250,12 @@ Examples:
         help="Compose project name for every docker compose call",
     )
     parser.add_argument(
-        "--compose-log",
-        choices=("always", "on-failure"),
-        default="always",
+        "--import",
+        dest="import_scenario",
+        action="store_true",
         help=(
-            "keep compose.log always, or only when the run did not complete "
-            "(default: always)"
+            "import the scenario with the scenario checker into the run folder "
+            "(scenario/<name>/) and run the adapted copy"
         ),
     )
     args = parser.parse_args()

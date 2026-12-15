@@ -21,7 +21,7 @@ services:
       CUSTOM_LANELET: ${CUSTOM_LANELET:-}
     volumes:
       - ../../utils/scenario-checker/scenario_checker.py:/scenario_checker.py:ro
-      - ${SCENARIOS_HOST_DIRECTORY:-../../scenarios}:/scenarios
+      - ../../scenarios:/scenarios
 
   carla-scenario-runner-ros-manual-testing:
     profiles:
@@ -57,7 +57,7 @@ services:
       - carla-ros-bridge
     environment:
       SCENARIO_FILE: ${SCENARIO_FILE}
-      RESULTS_HOST_DIRECTORY: ${RESULTS_HOST_DIRECTORY:-}
+      DATA_DIRECTORY: ${DATA_DIRECTORY:-}
     command:
       - /bin/bash
       - -ic
@@ -65,8 +65,8 @@ services:
         set -e
         python3 /scenario_checker.py validate-runtime "/$${SCENARIO_FILE}"
         RESULT_OPTIONS=()
-        if [ -n "$${RESULTS_HOST_DIRECTORY}" ]; then
-          RESULT_OPTIONS=(--json --outputDir /results)
+        if [ -n "$${DATA_DIRECTORY}" ]; then
+          RESULT_OPTIONS=(--json --outputDir /run/runner)
         fi
         exec python3 -u "$${SCENARIO_RUNNER_PATH}/scenario_runner.py" \
           --host "$${CARLA_HOST}" \
@@ -76,4 +76,4 @@ services:
           --waitForEgo \
           "$${RESULT_OPTIONS[@]}"
     volumes:
-      - ${RESULTS_HOST_DIRECTORY:-../../scenarios}:/results
+      - ../../${DATA_DIRECTORY:-scenarios}:/run

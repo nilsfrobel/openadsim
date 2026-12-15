@@ -79,4 +79,4 @@ services:
           /understanding/autoware_multi_object_tracker/object_list \
           /understanding/lanelet2_object_list_prediction/object_list
     volumes:
-      - ${BAG_HOST_DIRECTORY:-../../${BAG_DIRECTORY:-openadstack/monitoring/volume}}:/tmp/rosbags
+      - ../../${BAG_DIRECTORY:-openadstack/monitoring/volume}:/tmp/rosbags

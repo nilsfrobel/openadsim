@@ -16,12 +16,7 @@ se = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(se)
 
 PROFILES = "carla,no-environment,automated-testing,no-perception,planning"
-NEW_NAMES = (
-    "BAG_NAME",
-    "BAG_HOST_DIRECTORY",
-    "SCENARIOS_HOST_DIRECTORY",
-    "RESULTS_HOST_DIRECTORY",
-)
+NEW_NAMES = ("BAG_NAME",)
 
 
 def parse(*argv: str):
@@ -256,23 +251,25 @@ class OutputDirectoryTest(TempRootTest):
         executor = make_executor("-b", "--scenario", "x.xosc", "--output-dir", str(output))
         environment = {}
         executor.prepare_output("x", environment)
-        self.assertEqual(environment["DATA_DIRECTORY"], output.as_posix())
-        self.assertEqual(environment["BAG_DIRECTORY"], (output / "bags").as_posix())
-        self.assertEqual(environment["BAG_HOST_DIRECTORY"], (output / "bags").as_posix())
-        self.assertEqual(environment["OP_DIRECTORY"], (output / "op").as_posix())
+        relative = Path(os.path.relpath(output, self.root))
+        self.assertTrue(relative.as_posix().startswith("../"))
+        self.assertEqual(environment["DATA_DIRECTORY"], relative.as_posix())
+        self.assertEqual(environment["BAG_DIRECTORY"], (relative / "bags").as_posix())
+        self.assertEqual(environment["OP_DIRECTORY"], (relative / "op").as_posix())
         self.assertTrue((output / "bags").is_dir())
+        self.assertTrue((output / "runner").is_dir())
         environment_file = executor.save_environment(environment, {"DATA_DIRECTORY"})
-        self.assertEqual(environment_file, output / "environment.json")
-        self.assertTrue(environment_file.is_file())
+        self.assertEqual(environment_file, relative / "environment.json")
+        self.assertTrue((output / "environment.json").is_file())
 
     def test_output_dir_without_bag(self):
         executor = make_executor("--scenario", "x.xosc", "--output-dir", "out")
         environment = {}
         executor.prepare_output("x", environment)
-        self.assertEqual(environment["DATA_DIRECTORY"], (self.root / "out").as_posix())
+        self.assertEqual(environment["DATA_DIRECTORY"], "out")
         self.assertEqual(environment["BAG_DIRECTORY"], "")
-        self.assertEqual(environment["BAG_HOST_DIRECTORY"], "")
         self.assertFalse((self.root / "out" / "bags").exists())
+        self.assertTrue((self.root / "out" / "runner").is_dir())
 
     def test_default_run_folder_unchanged(self):
         executor = make_executor("-b")
@@ -283,17 +280,12 @@ class OutputDirectoryTest(TempRootTest):
         self.assertEqual(data_directory.parent, Path("examples/scenario-execution/scenario-data"))
         self.assertTrue(data_directory.name.startswith("x__"))
         self.assertEqual(environment["BAG_DIRECTORY"], (data_directory / "bags").as_posix())
-        self.assertEqual(environment["BAG_HOST_DIRECTORY"], "")
         self.assertTrue((self.root / data_directory / "bags").is_dir())
+        self.assertTrue((self.root / data_directory / "runner").is_dir())
 
 
 class RunScenarioEnvironmentTest(TempRootTest):
-    HOST_VALUES = {
-        "BAG_NAME": "old",
-        "BAG_HOST_DIRECTORY": "/tmp/old-bags",
-        "SCENARIOS_HOST_DIRECTORY": "/tmp/old-scenarios",
-        "RESULTS_HOST_DIRECTORY": "/tmp/old-results",
-    }
+    HOST_VALUES = {"BAG_NAME": "old"}
 
     def run_scenario(self, *argv: str) -> dict[str, str]:
         """Run run_scenario with Docker and the checker replaced.
@@ -321,17 +313,14 @@ class RunScenarioEnvironmentTest(TempRootTest):
             executor.run_scenario(scenario, 1, 1)
         return captured
 
-    def test_bag_name_and_bag_host_directory(self):
+    def test_bag_name_and_relative_directories(self):
         environment = self.run_scenario(
             "-b", "--scenario", "scenarios/x.xosc",
             "--output-dir", "out", "--bag-name", "sim_1",
         )
         self.assertEqual(environment["BAG_NAME"], "sim_1")
-        self.assertEqual(
-            environment["BAG_HOST_DIRECTORY"], (self.root / "out" / "bags").as_posix()
-        )
-        self.assertEqual(environment["SCENARIOS_HOST_DIRECTORY"], "")
-        self.assertEqual(environment["RESULTS_HOST_DIRECTORY"], "")
+        self.assertEqual(environment["DATA_DIRECTORY"], "out")
+        self.assertEqual(environment["BAG_DIRECTORY"], "out/bags")
         snapshot = json.loads(
             (self.root / "out" / "environment.json").read_text(encoding="utf-8")
         )
@@ -345,8 +334,8 @@ class RunScenarioEnvironmentTest(TempRootTest):
                 self.assertEqual(environment[name], "")
 
 
-class ResultTest(TempRootTest):
-    """result.json for every outcome of run_scenario, with Docker replaced."""
+class ScenarioRunTest(TempRootTest):
+    """Base class: run_scenario once with Docker and the checker replaced."""
 
     def run_scenario(
         self,
@@ -356,15 +345,19 @@ class ResultTest(TempRootTest):
         validate_error=None,
         map_environment=None,
         bag_files=("metadata.yaml", "bag_0.mcap"),
+        importer=None,
     ):
         """Run run_scenario once.
 
-        Returns (result.json content or None, run folder or None, raised
-        exception or None, whether result.json existed during the clean-up).
+        importer replaces import_scenario when given. Returns (result.json
+        content or None, run folder or None, raised exception or None, whether
+        result.json existed during the clean-up); the environment handed to
+        docker compose up is kept in self.up_environment.
         """
         scenario = self.scenario()
         executor = make_executor(*argv)
         state = {"folder": None, "result_during_cleanup": None}
+        self.up_environment = None
 
         def fake_map(scenario_file, environment):
             environment.update(map_environment or {"MAP": "campus"})
@@ -372,6 +365,7 @@ class ResultTest(TempRootTest):
 
         def fake_up(environment, label, compose_log):
             state["folder"] = compose_log.parent
+            self.up_environment = dict(environment)
             compose_log.write_text("compose output\n", encoding="utf-8")
             if environment["BAG_DIRECTORY"]:
                 name = environment["BAG_NAME"] or "x/rosbag2_test"
@@ -404,6 +398,11 @@ class ResultTest(TempRootTest):
             mock.patch.object(executor, "run_compose_scenario", side_effect=fake_up),
             mock.patch.object(executor, "save_scenario_logs", side_effect=fake_logs),
             mock.patch.object(executor, "cleanup_containers", side_effect=fake_cleanup),
+            mock.patch.object(
+                executor,
+                "import_scenario",
+                side_effect=importer or AssertionError("unexpected import"),
+            ),
         ):
             try:
                 executor.run_scenario(scenario, 1, 1)
@@ -418,6 +417,10 @@ class ResultTest(TempRootTest):
             else None
         )
         return result, folder, raised, state["result_during_cleanup"]
+
+
+class ResultTest(ScenarioRunTest):
+    """result.json for every outcome of run_scenario."""
 
     def test_completed(self):
         result, folder, raised, during_cleanup = self.run_scenario(
@@ -528,29 +531,20 @@ class ResultTest(TempRootTest):
         self.assertEqual(result["scenario"], "../../../../scenarios/x.xosc")
         self.assertEqual(result["bag"], "bags/x/rosbag2_test")
 
-    def test_compose_log_on_failure_deleted_after_success(self):
-        result, folder, _, _ = self.run_scenario(
-            "--scenario", "scenarios/x.xosc", "--output-dir", "out",
-            "--compose-log", "on-failure",
+    def test_output_dir_outside_repository(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        output = Path(outside.name).resolve() / ".sim_run.tmp"
+        result, folder, raised, _ = self.run_scenario(
+            "-b", "--scenario", "scenarios/x.xosc",
+            "--output-dir", str(output), "--bag-name", "sim_1",
         )
+        self.assertIsNone(raised)
+        self.assertEqual(folder.resolve(), output)
         self.assertEqual(result["status"], "completed")
-        self.assertFalse((folder / "compose.log").exists())
-        self.assertNotIn("compose.log", result["files"])
-
-    def test_compose_log_on_failure_kept_after_error(self):
-        result, folder, _, _ = self.run_scenario(
-            "--scenario", "scenarios/x.xosc", "--output-dir", "out",
-            "--compose-log", "on-failure", up=1,
-        )
-        self.assertEqual(result["status"], "error")
-        self.assertTrue((folder / "compose.log").is_file())
-        self.assertIn("compose.log", result["files"])
-
-    def test_compose_log_always_kept(self):
-        result, folder, _, _ = self.run_scenario(
-            "--scenario", "scenarios/x.xosc", "--output-dir", "out"
-        )
-        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["bag"], "bags/sim_1")
+        self.assertTrue((output / "bags" / "sim_1" / "metadata.yaml").is_file())
+        self.assertTrue((output / "runner").is_dir())
         self.assertIn("compose.log", result["files"])
 
     def test_write_error_logged(self):
@@ -563,19 +557,231 @@ class ResultTest(TempRootTest):
         self.assertIn("Could not write result.json", logs.output[-1])
 
 
-class ComposeLogOptionTest(unittest.TestCase):
+class ImportResultTest(ScenarioRunTest):
+    """result.json and the environment with --import (checker replaced)."""
+
+    def importer(self, scenario_file, run_folder, scenario_label):
+        """Write an adapted copy like the checker does and return it with its record."""
+        folder = run_folder / "scenario" / scenario_file.stem
+        folder.mkdir(parents=True)
+        imported = folder / scenario_file.name
+        imported.write_text("<OpenSCENARIO/>\n", encoding="utf-8")
+        (folder / "import.json").write_text("{}\n", encoding="utf-8")
+        return imported, {
+            "directory": f"scenario/{scenario_file.stem}",
+            "actions": ["Renamed ego actor ego_45 to ego_vehicle"],
+            "warnings": [],
+        }
+
+    def test_import_runs_the_adapted_copy(self):
+        result, folder, raised, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out", "--import",
+            importer=self.importer,
+        )
+        self.assertIsNone(raised)
+        self.assertEqual(result["scenario"], "../scenarios/x.xosc")
+        self.assertEqual(result["executed_scenario"], "scenario/x/x.xosc")
+        self.assertEqual(
+            result["import"],
+            {
+                "directory": "scenario/x",
+                "actions": ["Renamed ego actor ego_45 to ego_vehicle"],
+                "warnings": [],
+            },
+        )
+        self.assertIn("scenario/x/x.xosc", result["files"])
+        self.assertEqual(self.up_environment["SCENARIO_FILE"], "run/scenario/x/x.xosc")
+
+    def test_import_into_default_run_folder(self):
+        result, folder, raised, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--import", importer=self.importer
+        )
+        self.assertIsNone(raised)
+        self.assertEqual(result["executed_scenario"], "scenario/x/x.xosc")
+        self.assertEqual(self.up_environment["SCENARIO_FILE"], "run/scenario/x/x.xosc")
+
+    def test_import_failed(self):
+        def failing_importer(scenario_file, run_folder, scenario_label):
+            raise se.ScenarioExecutionError("Scenario import failed: no ego")
+
+        result, _, raised, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out", "--import",
+            importer=failing_importer,
+        )
+        self.assertIsInstance(raised, se.ScenarioExecutionError)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error"], "Scenario import failed: no ego")
+        self.assertEqual(result["executed_scenario"], "../scenarios/x.xosc")
+        self.assertIsNone(result["import"])
+        self.assertIsNone(self.up_environment)
+
+    def test_scenario_inside_scenarios_without_import(self):
+        result, _, _, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out"
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(self.up_environment["SCENARIO_FILE"], "scenarios/x.xosc")
+
+
+class ImportScenarioTest(TempRootTest):
+    """import_scenario with the checker call replaced."""
+
+    def setUp(self):
+        super().setUp()
+        checker = self.root / "checker.py"
+        checker.write_text("", encoding="utf-8")
+        patcher = mock.patch.object(se, "SCENARIO_CHECKER", checker)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.run_folder = self.root / "out"
+        self.run_folder.mkdir()
+        self.source = self.scenario("scenario_61a68987_000.xosc")
+        self.executor = make_executor("--scenario", "x.xosc", "--import")
+
+    def call(self, returncode=0, payload=None, stdout=None, create=True):
+        """Call import_scenario with a replaced checker run.
+
+        Returns (result of import_scenario or raised exception, checker command).
+        """
+        imported = self.run_folder / "scenario" / "scenario_61a68987_000"
+        if create:
+            imported.mkdir(parents=True)
+            (imported / "scenario_61a68987_000.xosc").write_text("x", encoding="utf-8")
+        if payload is None:
+            payload = {
+                "valid": True,
+                "directory": "out/scenario/scenario_61a68987_000",
+                "scenario_file": "out/scenario/scenario_61a68987_000/scenario_61a68987_000.xosc",
+                "actions": ["Added RosRouteController to ego_vehicle"],
+                "warnings": ["No ego AssignRouteAction event found"],
+            }
+        output = stdout if stdout is not None else json.dumps(payload).encode()
+        completed = se.subprocess.CompletedProcess([], returncode, output, b"")
+        with mock.patch.object(se, "run_command", return_value=completed) as run:
+            try:
+                value = self.executor.import_scenario(self.source, self.run_folder, "label")
+            except se.ScenarioExecutionError as error:
+                value = error
+        return value, run.call_args.args[0]
+
+    def test_success(self):
+        with self.assertLogs(se.LOGGER, "WARNING") as logs:
+            (imported, record), command = self.call()
+        self.assertEqual(
+            command[2:],
+            [
+                "import", str(self.source),
+                "--output-root", str(self.run_folder / "scenario"),
+                "--name", "scenario_61a68987_000",
+                "--repo-root", str(self.root),
+                "--json",
+            ],
+        )
+        self.assertEqual(
+            imported,
+            self.run_folder / "scenario/scenario_61a68987_000/scenario_61a68987_000.xosc",
+        )
+        self.assertEqual(
+            record,
+            {
+                "directory": "scenario/scenario_61a68987_000",
+                "actions": ["Added RosRouteController to ego_vehicle"],
+                "warnings": ["No ego AssignRouteAction event found"],
+            },
+        )
+        self.assertIn("No ego AssignRouteAction event found", logs.output[0])
+
+    def test_absolute_path_from_checker(self):
+        absolute = (
+            self.run_folder / "scenario/scenario_61a68987_000/scenario_61a68987_000.xosc"
+        )
+        payload = {"valid": True, "scenario_file": str(absolute), "warnings": []}
+        (imported, _), _ = self.call(payload=payload)
+        self.assertEqual(imported, absolute)
+
+    def test_checker_error(self):
+        payload = {"valid": False, "errors": ["no ego", "unknown map"], "warnings": []}
+        error, _ = self.call(returncode=1, payload=payload, create=False)
+        self.assertIsInstance(error, se.ScenarioExecutionError)
+        self.assertEqual(str(error), "Scenario import failed: no ego; unknown map")
+
+    def test_invalid_output(self):
+        error, _ = self.call(returncode=1, stdout=b"Traceback", create=False)
+        self.assertIsInstance(error, se.ScenarioExecutionError)
+        self.assertIn("invalid output", str(error))
+
+    def test_no_scenario_file(self):
+        error, _ = self.call(payload={"valid": True}, create=False)
+        self.assertIsInstance(error, se.ScenarioExecutionError)
+        self.assertIn("no imported scenario", str(error))
+
+    def test_imported_file_missing(self):
+        payload = {
+            "valid": True,
+            "scenario_file": "out/scenario/scenario_61a68987_000/scenario_61a68987_000.xosc",
+            "warnings": [],
+        }
+        error, _ = self.call(payload=payload, create=False)
+        self.assertIsInstance(error, se.ScenarioExecutionError)
+        self.assertIn("imported scenario not found", str(error))
+
+
+class MountScenarioTest(TempRootTest):
+    def setUp(self):
+        super().setUp()
+        self.run_folder = self.root / "out"
+
+    def file(self, path: Path) -> Path:
+        """Create an empty scenario file at path and return it."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+        return path
+
+    def test_inside_scenarios(self):
+        environment = {}
+        make_executor().mount_scenario(
+            self.scenario("a/x.xosc"), self.run_folder, environment
+        )
+        self.assertEqual(environment["SCENARIO_FILE"], "scenarios/a/x.xosc")
+
+    def test_inside_run_folder(self):
+        scenario = self.file(self.run_folder / "scenario/x/x.xosc")
+        environment = {}
+        make_executor().mount_scenario(scenario, self.run_folder, environment)
+        self.assertEqual(environment["SCENARIO_FILE"], "run/scenario/x/x.xosc")
+
+    def test_run_folder_outside_repository(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        run_folder = Path(outside.name).resolve() / ".sim_run.tmp"
+        scenario = self.file(run_folder / "scenario/x/x.xosc")
+        environment = {}
+        make_executor().mount_scenario(scenario, run_folder, environment)
+        self.assertEqual(environment["SCENARIO_FILE"], "run/scenario/x/x.xosc")
+
+    def test_outside_scenarios_needs_import(self):
+        scenario = self.file(self.root / "elsewhere" / "x.xosc")
+        with self.assertRaisesRegex(se.ScenarioExecutionError, "need --import"):
+            make_executor().mount_scenario(scenario, self.run_folder, {})
+
+    def test_run_folder_only_prebuilt_maps(self):
+        scenario = self.file(self.run_folder / "scenario/x/x.xosc")
+        for name in ("CUSTOM_OPENDRIVE", "CUSTOM_LANELET"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(
+                    se.ScenarioExecutionError, "only prebuilt CARLA maps"
+                ):
+                    make_executor().mount_scenario(
+                        scenario, self.run_folder, {name: "map"}
+                    )
+
+
+class ImportOptionTest(unittest.TestCase):
     def test_default(self):
-        self.assertEqual(parse("-c", "config.json").compose_log, "always")
+        self.assertFalse(parse("-c", "config.json").import_scenario)
 
-    def test_on_failure(self):
-        args = parse("-c", "config.json", "--compose-log", "on-failure")
-        self.assertEqual(args.compose_log, "on-failure")
-
-    def test_invalid_value(self):
-        with mock.patch.object(sys, "stderr", io.StringIO()):
-            with self.assertRaises(SystemExit) as raised:
-                parse("-c", "config.json", "--compose-log", "never")
-        self.assertEqual(raised.exception.code, 2)
+    def test_import(self):
+        self.assertTrue(parse("-c", "config.json", "--import").import_scenario)
 
 
 class RunTest(TempRootTest):
