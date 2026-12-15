@@ -45,6 +45,8 @@ DERIVED_ENV_NAMES = SCRIPT_MANAGED_ENV_NAMES | {
     "MAP",
 }
 RUNTIME_ARGUMENT_NAMES = {"SCENARIO_FILTER", "TIME_BETWEEN_EXECUTIONS"}
+RESULT_FORMAT_VERSION = 1
+SUCCESS_STATUSES = ("completed", "criteria_failed")
 LOGGER = logging.getLogger("scenario-execution")
 
 
@@ -208,6 +210,14 @@ def require_file(path: Path, description: str) -> None:
 
 def repo_relative(path: Path) -> str:
     return os.path.relpath(path, ROOT_DIR)
+
+
+def run_relative(path: Path, run_folder: Path) -> str:
+    """Return path relative to the run folder, with forward slashes.
+
+    Paths outside the run folder start with "..". Does not raise.
+    """
+    return Path(os.path.relpath(path, run_folder)).as_posix()
 
 
 def read_logic_file(scenario_file: Path) -> str:
@@ -743,6 +753,56 @@ class ScenarioExecutor:
             environment,
         )
 
+    def find_bag(self, environment: dict[str, str], run_folder: Path) -> str | None:
+        """Find the complete bag of a run.
+
+        Returns the folder that contains the bag's metadata.yaml, relative to the
+        run folder, or None if no bag was recorded or it is incomplete. Does not
+        raise.
+        """
+        if not environment.get("BAG_DIRECTORY"):
+            return None
+        bag_directory = ROOT_DIR / environment["BAG_DIRECTORY"]
+        metadata_files = sorted(bag_directory.rglob("metadata.yaml"))
+        if not metadata_files:
+            return None
+        return run_relative(metadata_files[0].parent, run_folder)
+
+    def write_result(
+        self,
+        run_folder: Path,
+        environment: dict[str, str],
+        result: dict[str, object],
+        scenario_label: str,
+    ) -> Path:
+        """Write result.json into the run folder.
+
+        result holds the fields from format_version to import; bag and files are
+        added here. With --compose-log on-failure, compose.log is deleted first
+        if the status is completed or criteria_failed. Returns the path of
+        result.json. Raises OSError if a file cannot be deleted or written.
+        """
+        if (
+            self.args.compose_log == "on-failure"
+            and result["status"] in SUCCESS_STATUSES
+        ):
+            (run_folder / "compose.log").unlink(missing_ok=True)
+
+        result_file = run_folder / "result.json"
+        result["bag"] = self.find_bag(environment, run_folder)
+        result["files"] = sorted(
+            run_relative(path, run_folder)
+            for path in run_folder.rglob("*")
+            if path.is_file() and path != result_file
+        )
+        with result_file.open("w", encoding="utf-8") as output:
+            json.dump(result, output, indent=2)
+            output.write("\n")
+        LOGGER.info(
+            "%s Result: %s | status=%s", scenario_label, result_file, result["status"]
+        )
+        return result_file
+
     def run_scenario(
         self, scenario_file: Path, scenario_index: int, scenario_count: int
     ) -> None:
@@ -775,19 +835,34 @@ class ScenarioExecutor:
         log_environment_names(f"{scenario_label} Config overrides", overrides)
         LOGGER.info("%s Compose profiles: %s", scenario_label, ",".join(profiles))
 
-        profile_set = frozenset(profiles)
-        if self.args.pull_images and profile_set not in self.pulled_profile_sets:
-            LOGGER.info("%s Updating Compose images", scenario_label)
-            self.compose(["pull"], environment)
-            self.pulled_profile_sets.add(profile_set)
-
+        started_at = datetime.now(timezone.utc)
+        started = time.monotonic()
+        run_folder: Path | None = None
+        status = "error"
+        error: str | None = None
+        runner_exit_code: int | None = None
+        map_value: str | None = None
         try:
+            self.prepare_output(environment["SCENARIO_NAME"], environment)
+            run_folder = ROOT_DIR / environment["DATA_DIRECTORY"]
+
+            profile_set = frozenset(profiles)
+            if self.args.pull_images and profile_set not in self.pulled_profile_sets:
+                LOGGER.info("%s Updating Compose images", scenario_label)
+                self.compose(["pull"], environment)
+                self.pulled_profile_sets.add(profile_set)
+
             map_selection = self.resolve_map(scenario_file, environment)
+            if environment.get("MAP"):
+                map_value = environment["MAP"]
+            elif environment.get("CUSTOM_OPENDRIVE"):
+                map_value = run_relative(
+                    ROOT_DIR / environment["CUSTOM_OPENDRIVE"], run_folder
+                )
             lanelet_description = self.resolve_lanelet(
                 scenario_file, map_selection, environment
             )
             validate_scenario_compatibility(scenario_file, environment)
-            self.prepare_output(environment["SCENARIO_NAME"], environment)
             environment_file = self.save_environment(environment, snapshot_names)
             compose_log = ROOT_DIR / environment["DATA_DIRECTORY"] / "compose.log"
 
@@ -816,18 +891,52 @@ class ScenarioExecutor:
             return_code = self.run_compose_scenario(
                 environment, scenario_label, compose_log
             )
+            runner_exit_code = return_code
             log_return_code = self.save_scenario_logs(environment, scenario_label)
             if return_code:
+                error = f"Scenario runner exited with code {return_code}"
                 raise subprocess.CalledProcessError(return_code, COMPOSE_COMMAND)
             if log_return_code:
+                error = f"Could not collect scenario logs (exit code {log_return_code})"
                 raise subprocess.CalledProcessError(log_return_code, COMPOSE_COMMAND)
             if self.args.op_conversion:
                 assert map_selection.conversion_opendrive is not None
                 self.convert_to_omega_prime(
                     environment, map_selection.conversion_opendrive
                 )
+            status = "completed"
+        except KeyboardInterrupt:
+            status = "interrupted"
+            error = "Interrupted"
+            raise
+        except BaseException as caught:
+            if error is None:
+                error = str(caught) or type(caught).__name__
+            raise
         finally:
             self.cleanup_containers(environment, scenario_label)
+            if run_folder is not None:
+                result: dict[str, object] = {
+                    "format_version": RESULT_FORMAT_VERSION,
+                    "scenario": run_relative(scenario_file, run_folder),
+                    "executed_scenario": run_relative(scenario_file, run_folder),
+                    "status": status,
+                    "error": error,
+                    "runner_exit_code": runner_exit_code,
+                    "criteria": [],
+                    "started_at": started_at.isoformat(timespec="seconds"),
+                    "duration_sec": round(time.monotonic() - started, 3),
+                    "map": map_value,
+                    "import": None,
+                }
+                try:
+                    self.write_result(run_folder, environment, result, scenario_label)
+                except OSError as write_error:
+                    LOGGER.error(
+                        "%s Could not write result.json: %s",
+                        scenario_label,
+                        write_error,
+                    )
 
     def discover_scenarios(self, folder: Path) -> list[Path]:
         return sorted(
@@ -1053,6 +1162,15 @@ Examples:
         "--project-name",
         metavar="NAME",
         help="Compose project name for every docker compose call",
+    )
+    parser.add_argument(
+        "--compose-log",
+        choices=("always", "on-failure"),
+        default="always",
+        help=(
+            "keep compose.log always, or only when the run did not complete "
+            "(default: always)"
+        ),
     )
     args = parser.parse_args()
     if args.scenario and (

@@ -345,6 +345,239 @@ class RunScenarioEnvironmentTest(TempRootTest):
                 self.assertEqual(environment[name], "")
 
 
+class ResultTest(TempRootTest):
+    """result.json for every outcome of run_scenario, with Docker replaced."""
+
+    def run_scenario(
+        self,
+        *argv: str,
+        up=0,
+        logs=0,
+        validate_error=None,
+        map_environment=None,
+        bag_files=("metadata.yaml", "bag_0.mcap"),
+    ):
+        """Run run_scenario once.
+
+        Returns (result.json content or None, run folder or None, raised
+        exception or None, whether result.json existed during the clean-up).
+        """
+        scenario = self.scenario()
+        executor = make_executor(*argv)
+        state = {"folder": None, "result_during_cleanup": None}
+
+        def fake_map(scenario_file, environment):
+            environment.update(map_environment or {"MAP": "campus"})
+            return se.MapSelection("map")
+
+        def fake_up(environment, label, compose_log):
+            state["folder"] = compose_log.parent
+            compose_log.write_text("compose output\n", encoding="utf-8")
+            if environment["BAG_DIRECTORY"]:
+                name = environment["BAG_NAME"] or "x/rosbag2_test"
+                bag = se.ROOT_DIR / environment["BAG_DIRECTORY"] / name
+                bag.mkdir(parents=True)
+                for file_name in bag_files:
+                    (bag / file_name).write_text("x", encoding="utf-8")
+            if isinstance(up, BaseException):
+                raise up
+            return up
+
+        def fake_logs(environment, label):
+            (se.ROOT_DIR / environment["DATA_DIRECTORY"] / "scenario.log").write_text(
+                "runner output\n", encoding="utf-8"
+            )
+            return logs
+
+        def fake_cleanup(environment, label):
+            folder = se.ROOT_DIR / environment["DATA_DIRECTORY"]
+            state["folder"] = folder
+            state["result_during_cleanup"] = (folder / "result.json").exists()
+
+        raised = None
+        with (
+            mock.patch.object(executor, "resolve_map", side_effect=fake_map),
+            mock.patch.object(executor, "resolve_lanelet", return_value="lanelet"),
+            mock.patch.object(
+                se, "validate_scenario_compatibility", side_effect=validate_error
+            ),
+            mock.patch.object(executor, "run_compose_scenario", side_effect=fake_up),
+            mock.patch.object(executor, "save_scenario_logs", side_effect=fake_logs),
+            mock.patch.object(executor, "cleanup_containers", side_effect=fake_cleanup),
+        ):
+            try:
+                executor.run_scenario(scenario, 1, 1)
+            except BaseException as error:  # noqa: BLE001 - returned to the test
+                raised = error
+
+        folder = state["folder"]
+        result_file = folder / "result.json" if folder else None
+        result = (
+            json.loads(result_file.read_text(encoding="utf-8"))
+            if result_file and result_file.is_file()
+            else None
+        )
+        return result, folder, raised, state["result_during_cleanup"]
+
+    def test_completed(self):
+        result, folder, raised, during_cleanup = self.run_scenario(
+            "-b", "--scenario", "scenarios/x.xosc",
+            "--output-dir", "out", "--bag-name", "sim_1",
+        )
+        self.assertIsNone(raised)
+        self.assertEqual(folder, self.root / "out")
+        self.assertFalse(during_cleanup)
+        self.assertEqual(
+            list(result),
+            [
+                "format_version", "scenario", "executed_scenario", "status",
+                "error", "runner_exit_code", "criteria", "started_at",
+                "duration_sec", "map", "import", "bag", "files",
+            ],
+        )
+        self.assertEqual(result["format_version"], 1)
+        self.assertEqual(result["scenario"], "../scenarios/x.xosc")
+        self.assertEqual(result["executed_scenario"], "../scenarios/x.xosc")
+        self.assertEqual(result["status"], "completed")
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["runner_exit_code"], 0)
+        self.assertEqual(result["criteria"], [])
+        started_at = se.datetime.fromisoformat(result["started_at"])
+        self.assertIsNotNone(started_at.tzinfo)
+        self.assertGreaterEqual(result["duration_sec"], 0)
+        self.assertEqual(result["map"], "campus")
+        self.assertIsNone(result["import"])
+        self.assertEqual(result["bag"], "bags/sim_1")
+        self.assertEqual(
+            result["files"],
+            [
+                "bags/sim_1/bag_0.mcap",
+                "bags/sim_1/metadata.yaml",
+                "compose.log",
+                "environment.json",
+                "scenario.log",
+            ],
+        )
+
+    def test_runner_failed(self):
+        result, _, raised, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out", up=1
+        )
+        self.assertIsInstance(raised, se.subprocess.CalledProcessError)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error"], "Scenario runner exited with code 1")
+        self.assertEqual(result["runner_exit_code"], 1)
+
+    def test_logs_not_collected(self):
+        result, _, raised, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out", logs=3
+        )
+        self.assertIsInstance(raised, se.subprocess.CalledProcessError)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(
+            result["error"], "Could not collect scenario logs (exit code 3)"
+        )
+        self.assertEqual(result["runner_exit_code"], 0)
+
+    def test_interrupted(self):
+        result, _, raised, during_cleanup = self.run_scenario(
+            "-b", "--scenario", "scenarios/x.xosc", "--output-dir", "out",
+            "--bag-name", "sim_1", up=KeyboardInterrupt(),
+        )
+        self.assertIsInstance(raised, KeyboardInterrupt)
+        self.assertFalse(during_cleanup)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(result["error"], "Interrupted")
+        self.assertIsNone(result["runner_exit_code"])
+        self.assertEqual(result["bag"], "bags/sim_1")
+
+    def test_error_before_the_runner(self):
+        result, folder, raised, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out",
+            validate_error=se.ScenarioExecutionError("Scenario validation failed: x"),
+        )
+        self.assertIsInstance(raised, se.ScenarioExecutionError)
+        self.assertEqual(folder, self.root / "out")
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error"], "Scenario validation failed: x")
+        self.assertIsNone(result["runner_exit_code"])
+        self.assertEqual(result["map"], "campus")
+        self.assertEqual(result["files"], [])
+
+    def test_custom_opendrive_map(self):
+        result, _, _, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out",
+            map_environment={"MAP": "", "CUSTOM_OPENDRIVE": "scenarios/x.xodr"},
+        )
+        self.assertEqual(result["map"], "../scenarios/x.xodr")
+
+    def test_incomplete_bag(self):
+        result, _, _, _ = self.run_scenario(
+            "-b", "--scenario", "scenarios/x.xosc", "--output-dir", "out",
+            "--bag-name", "sim_1", bag_files=("bag_0.mcap",),
+        )
+        self.assertIsNone(result["bag"])
+        self.assertIn("bags/sim_1/bag_0.mcap", result["files"])
+
+    def test_default_run_folder(self):
+        result, folder, raised, _ = self.run_scenario("-b")
+        self.assertIsNone(raised)
+        self.assertEqual(
+            folder.parent, self.root / "examples/scenario-execution/scenario-data"
+        )
+        self.assertEqual(result["scenario"], "../../../../scenarios/x.xosc")
+        self.assertEqual(result["bag"], "bags/x/rosbag2_test")
+
+    def test_compose_log_on_failure_deleted_after_success(self):
+        result, folder, _, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out",
+            "--compose-log", "on-failure",
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertFalse((folder / "compose.log").exists())
+        self.assertNotIn("compose.log", result["files"])
+
+    def test_compose_log_on_failure_kept_after_error(self):
+        result, folder, _, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out",
+            "--compose-log", "on-failure", up=1,
+        )
+        self.assertEqual(result["status"], "error")
+        self.assertTrue((folder / "compose.log").is_file())
+        self.assertIn("compose.log", result["files"])
+
+    def test_compose_log_always_kept(self):
+        result, folder, _, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out"
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertIn("compose.log", result["files"])
+
+    def test_write_error_logged(self):
+        (self.root / "out" / "result.json").mkdir(parents=True)
+        with self.assertLogs(se.LOGGER, "ERROR") as logs:
+            _, _, raised, _ = self.run_scenario(
+                "--scenario", "scenarios/x.xosc", "--output-dir", "out"
+            )
+        self.assertIsNone(raised)
+        self.assertIn("Could not write result.json", logs.output[-1])
+
+
+class ComposeLogOptionTest(unittest.TestCase):
+    def test_default(self):
+        self.assertEqual(parse("-c", "config.json").compose_log, "always")
+
+    def test_on_failure(self):
+        args = parse("-c", "config.json", "--compose-log", "on-failure")
+        self.assertEqual(args.compose_log, "on-failure")
+
+    def test_invalid_value(self):
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                parse("-c", "config.json", "--compose-log", "never")
+        self.assertEqual(raised.exception.code, 2)
+
+
 class RunTest(TempRootTest):
     def test_scenario_file_missing(self):
         executor = make_executor("--scenario", "scenarios/missing.xosc")
