@@ -850,6 +850,48 @@ class ScenarioExecutor:
             return None
         return run_relative(metadata_files[0].parent, run_folder)
 
+    def failed_criteria(self, run_folder: Path, scenario_label: str) -> list[str]:
+        """Find the failed required criteria in the scenario runner's result file.
+
+        The runner names its file itself, so the only *.json file in runner/ is
+        read. Returns the names of the criteria with success false that are not
+        optional, or an empty list (with a warning if there is no such file,
+        more than one, or it cannot be read). Does not raise.
+        """
+        result_files = sorted((run_folder / "runner").glob("*.json"))
+        if len(result_files) != 1:
+            LOGGER.warning(
+                "%s Expected one runner result file in runner/, found %s",
+                scenario_label,
+                len(result_files),
+            )
+            return []
+        try:
+            payload = json.loads(result_files[0].read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as read_error:
+            LOGGER.warning(
+                "%s Could not read runner result file %s: %s",
+                scenario_label,
+                result_files[0].name,
+                read_error,
+            )
+            return []
+        criteria = payload.get("criteria") if isinstance(payload, dict) else None
+        if not isinstance(criteria, list):
+            LOGGER.warning(
+                "%s Runner result file %s has no criteria list",
+                scenario_label,
+                result_files[0].name,
+            )
+            return []
+        return [
+            str(criterion.get("name"))
+            for criterion in criteria
+            if isinstance(criterion, dict)
+            and criterion.get("success") is False
+            and not criterion.get("optional")
+        ]
+
     def write_result(
         self,
         run_folder: Path,
@@ -980,7 +1022,12 @@ class ScenarioExecutor:
             runner_exit_code = return_code
             log_return_code = self.save_scenario_logs(environment, scenario_label)
             if return_code:
-                error = f"Scenario runner exited with code {return_code}"
+                failed_criteria = self.failed_criteria(run_folder, scenario_label)
+                if failed_criteria:
+                    status = "criteria_failed"
+                    error = "Failed criteria: " + ", ".join(failed_criteria)
+                else:
+                    error = f"Scenario runner exited with code {return_code}"
                 raise subprocess.CalledProcessError(return_code, COMPOSE_COMMAND)
             if log_return_code:
                 error = f"Could not collect scenario logs (exit code {log_return_code})"
@@ -1009,7 +1056,6 @@ class ScenarioExecutor:
                     "status": status,
                     "error": error,
                     "runner_exit_code": runner_exit_code,
-                    "criteria": [],
                     "started_at": started_at.isoformat(timespec="seconds"),
                     "duration_sec": round(time.monotonic() - started, 3),
                     "map": map_value,

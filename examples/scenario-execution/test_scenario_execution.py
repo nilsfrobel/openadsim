@@ -17,6 +17,23 @@ SPEC.loader.exec_module(se)
 
 PROFILES = "carla,no-environment,automated-testing,no-perception,planning"
 NEW_NAMES = ("BAG_NAME",)
+RUNNER_FILE = "scenario-generation_rts2026-12-15-14-14-00.json"
+
+
+def criterion(name: str, success: bool, optional: bool = False) -> dict:
+    """Return one criterion as the scenario runner writes it (fields of V5)."""
+    return {
+        "name": name,
+        "actor": "vehicle.ika.karl-235",
+        "optional": optional,
+        "expected": 100000,
+        "actual": 294,
+        "success": success,
+    }
+
+
+PASSED = [criterion("CollisionTest", True), criterion("RunningRedLightTest", True)]
+RUNNER_PASSED = {"scenario": "scenario-generation", "success": True, "criteria": PASSED}
 
 
 def parse(*argv: str):
@@ -346,10 +363,13 @@ class ScenarioRunTest(TempRootTest):
         map_environment=None,
         bag_files=("metadata.yaml", "bag_0.mcap"),
         importer=None,
+        runner_payload=RUNNER_PASSED,
     ):
         """Run run_scenario once.
 
-        importer replaces import_scenario when given. Returns (result.json
+        importer replaces import_scenario when given. runner_payload is written
+        as the runner's result file into runner/ (a string as raw text, None
+        writes no file). Returns (result.json
         content or None, run folder or None, raised exception or None, whether
         result.json existed during the clean-up); the environment handed to
         docker compose up is kept in self.up_environment.
@@ -373,6 +393,15 @@ class ScenarioRunTest(TempRootTest):
                 bag.mkdir(parents=True)
                 for file_name in bag_files:
                     (bag / file_name).write_text("x", encoding="utf-8")
+            if runner_payload is not None:
+                text = (
+                    runner_payload
+                    if isinstance(runner_payload, str)
+                    else json.dumps(runner_payload)
+                )
+                (compose_log.parent / "runner" / RUNNER_FILE).write_text(
+                    text, encoding="utf-8"
+                )
             if isinstance(up, BaseException):
                 raise up
             return up
@@ -434,7 +463,7 @@ class ResultTest(ScenarioRunTest):
             list(result),
             [
                 "format_version", "scenario", "executed_scenario", "status",
-                "error", "runner_exit_code", "criteria", "started_at",
+                "error", "runner_exit_code", "started_at",
                 "duration_sec", "map", "import", "bag", "files",
             ],
         )
@@ -444,7 +473,6 @@ class ResultTest(ScenarioRunTest):
         self.assertEqual(result["status"], "completed")
         self.assertIsNone(result["error"])
         self.assertEqual(result["runner_exit_code"], 0)
-        self.assertEqual(result["criteria"], [])
         started_at = se.datetime.fromisoformat(result["started_at"])
         self.assertIsNotNone(started_at.tzinfo)
         self.assertGreaterEqual(result["duration_sec"], 0)
@@ -458,6 +486,7 @@ class ResultTest(ScenarioRunTest):
                 "bags/sim_1/metadata.yaml",
                 "compose.log",
                 "environment.json",
+                f"runner/{RUNNER_FILE}",
                 "scenario.log",
             ],
         )
@@ -555,6 +584,128 @@ class ResultTest(ScenarioRunTest):
             )
         self.assertIsNone(raised)
         self.assertIn("Could not write result.json", logs.output[-1])
+
+
+class CriteriaStatusTest(ScenarioRunTest):
+    """Status from the runner's result file when the runner exits with an error."""
+
+    def run_with(self, criteria, up=1, **kwargs):
+        """Run once with a runner file that lists criteria; return (result, raised)."""
+        payload = {"scenario": "scenario-generation", "success": False, "criteria": criteria}
+        result, _, raised, _ = self.run_scenario(
+            "--scenario", "scenarios/x.xosc", "--output-dir", "out",
+            up=up, runner_payload=payload, **kwargs,
+        )
+        return result, raised
+
+    def test_criteria_failed(self):
+        result, raised = self.run_with(
+            [
+                criterion("CollisionTest", True),
+                criterion("CheckDrivenDistance", False),
+                criterion("RunningRedLightTest", False),
+            ]
+        )
+        self.assertIsInstance(raised, se.subprocess.CalledProcessError)
+        self.assertEqual(result["status"], "criteria_failed")
+        self.assertEqual(
+            result["error"], "Failed criteria: CheckDrivenDistance, RunningRedLightTest"
+        )
+        self.assertEqual(result["runner_exit_code"], 1)
+        self.assertNotIn("criteria", result)
+        self.assertIn(f"runner/{RUNNER_FILE}", result["files"])
+
+    def test_only_optional_criterion_failed(self):
+        result, _ = self.run_with(
+            [criterion("CollisionTest", True), criterion("KeepLane", False, True)]
+        )
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error"], "Scenario runner exited with code 1")
+
+    def test_exit_code_0_is_completed(self):
+        result, raised = self.run_with([criterion("CheckDrivenDistance", False)], up=0)
+        self.assertIsNone(raised)
+        self.assertEqual(result["status"], "completed")
+        self.assertIsNone(result["error"])
+
+    def test_runner_failed_without_result_file(self):
+        with self.assertLogs(se.LOGGER, "WARNING") as logs:
+            result, _, _, _ = self.run_scenario(
+                "--scenario", "scenarios/x.xosc", "--output-dir", "out",
+                up=1, runner_payload=None,
+            )
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error"], "Scenario runner exited with code 1")
+        self.assertIn("found 0", logs.output[0])
+
+    def test_criteria_failed_and_logs_not_collected(self):
+        result, _ = self.run_with([criterion("CheckDrivenDistance", False)], logs=3)
+        self.assertEqual(result["status"], "criteria_failed")
+
+
+class FailedCriteriaTest(TempRootTest):
+    """failed_criteria on the runner/ folder of a run."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_folder = self.root / "out"
+        (self.run_folder / "runner").mkdir(parents=True)
+
+    def write(self, name: str, payload) -> None:
+        """Write payload (JSON, or a string as raw text) into runner/."""
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        (self.run_folder / "runner" / name).write_text(text, encoding="utf-8")
+
+    def failed(self):
+        """Call failed_criteria and return its result."""
+        return make_executor().failed_criteria(self.run_folder, "label")
+
+    def assert_warning(self, message: str) -> None:
+        """Check that failed_criteria returns [] and logs message as a warning."""
+        with self.assertLogs(se.LOGGER, "WARNING") as logs:
+            self.assertEqual(self.failed(), [])
+        self.assertIn(message, logs.output[0])
+
+    def test_failed_required_criteria(self):
+        self.write(
+            RUNNER_FILE,
+            {
+                "criteria": [
+                    criterion("CollisionTest", True),
+                    criterion("CheckDrivenDistance", False),
+                    criterion("KeepLane", False, True),
+                    "x",
+                ]
+            },
+        )
+        self.write("notes.txt", "x")
+        self.assertEqual(self.failed(), ["CheckDrivenDistance"])
+
+    def test_all_passed(self):
+        self.write(RUNNER_FILE, RUNNER_PASSED)
+        self.assertEqual(self.failed(), [])
+
+    def test_no_file(self):
+        self.assert_warning("found 0")
+
+    def test_missing_runner_folder(self):
+        (self.run_folder / "runner").rmdir()
+        self.assert_warning("found 0")
+
+    def test_two_files(self):
+        self.write("a.json", RUNNER_PASSED)
+        self.write("b.json", RUNNER_PASSED)
+        self.assert_warning("found 2")
+
+    def test_invalid_json(self):
+        self.write(RUNNER_FILE, "{")
+        self.assert_warning("Could not read runner result file")
+
+    def test_no_criteria_list(self):
+        for payload in ([], {"success": True}, {"criteria": "x"}):
+            with self.subTest(payload=payload):
+                self.write(RUNNER_FILE, payload)
+                self.assert_warning("has no criteria list")
 
 
 class ImportResultTest(ScenarioRunTest):
