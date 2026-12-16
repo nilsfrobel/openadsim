@@ -50,7 +50,25 @@ All variables below can be set through the Configuration GUI or manually in `.en
 
 CARLA uses one profile from both the Environment and Testing groups. Their defaults are `environment` and `manual-testing`. SUMO uses neither group.
 
-Add `bag-recording` when ROS bag capture is required. Each run is stored in `<BAG_DIRECTORY>/<scenario name>/rosbag2_<YYYY_MM_DD-HH_MM_SS>/` when a scenario is selected in `.env` (`manual/` without `SCENARIO_FILE`). `BAG_DIRECTORY` is relative to the repository root and defaults to `openadstack/monitoring/volume`. Message timestamps use the simulation clock. Stop a recording with `docker compose down`, so the recorder can finish the bag.
+Add `bag-recording` to `COMPOSE_PROFILES` when ROS bag capture is required (**Record ROS Bag** in the Configuration GUI). Two more `.env` variables control where the bag is written:
+
+| Variable | Effect |
+| --- | --- |
+| `BAG_DIRECTORY` | Base folder of all bags, relative to the repository root (default `openadstack/monitoring/volume`) |
+| `BAG_NAME` | Fixed bag folder name instead of `<scenario name>/rosbag2_<date>` |
+
+> [!NOTE]
+> `BAG_DIRECTORY` and `BAG_NAME` are not part of the Configuration GUI yet. Saving in the Configuration GUI removes them from `.env`.
+
+The subfolder of each recording depends on `SCENARIO_FILE` and `BAG_NAME`:
+
+| Setting | Bag folder (default `BAG_DIRECTORY`) |
+| --- | --- |
+| `SCENARIO_FILE` set, e.g. `scenarios/scenario-generator/campus_following.xosc` | `openadstack/monitoring/volume/campus_following/rosbag2_<YYYY_MM_DD-HH_MM_SS>/` |
+| `SCENARIO_FILE` empty, e.g. manual driving | `openadstack/monitoring/volume/manual/rosbag2_<YYYY_MM_DD-HH_MM_SS>/` |
+| `BAG_NAME` set | `openadstack/monitoring/volume/<BAG_NAME>/` |
+
+The scenario subfolder follows `SCENARIO_FILE` in `.env`, not the scenario selected in RViz during manual testing. [`scenario-execution.py`](./example-scenario-execution.md#execute-multiple-scenarios) writes bags into the `bags/` folder of each run instead and sets `BAG_NAME` with `--bag-name`. More information on `scenario-execution.py` is in [Example: Scenario Execution](./example-scenario-execution.md). Message timestamps in the bag files use the simulation clock. Stop a recording with `docker compose down`, so the recorder can finish the bag.
 
 ## Service Overview
 

@@ -1209,19 +1209,35 @@ Configuration:
   CARLA maps.
 
   SCENARIO_FILE, SCENARIO_NAME, LANELET_RELOAD, DATA_DIRECTORY,
-  BAG_DIRECTORY, and OP_DIRECTORY are script-managed and forbidden in JSON.
+  BAG_DIRECTORY, BAG_NAME, and OP_DIRECTORY are script-managed and forbidden
+  in JSON.
   SCENARIO_FILTER and the delay (-t) are runtime arguments, not environment
   variables.
 
 Scenario rules:
   The top-level env applies to every scenario. Each ordered rule selects an
   exact repo-relative path with "scenario" or a group with the Python regex
-  "match". Later matching rules win; an empty string clears a value.
-  Each run uses <scenario>__<YYYYMMDDTHHMMSSZ> as its output directory.
+  "match". Later matching rules win. An empty string clears a value.
+  Each run uses <scenario>__<YYYYMMDDTHHMMSSZ> as its output directory,
+  unless --output-dir is given.
   Effective values are saved as environment.json. When bag recording is
   enabled, bags are written below the run's bags directory.
   Compose output is written to compose.log; the console reports progress every
   10 seconds and the final duration and exit code.
+
+Run folder and result.json:
+  Every run folder gets result.json with the status (completed,
+  criteria_failed, error, interrupted), the reason, the runner exit code, the
+  bag and all files. The subdirectory runner/ holds the scenario runner's own
+  result file with all criteria.
+
+One scenario from another tool:
+  --scenario runs one file, --output-dir writes the run into a folder of the
+  caller's choice, --import adapts a copy of the scenario with the scenario
+  checker (required outside the scenarios folder and prebuilt CARLA maps only),
+  --bag-name names the bag and --project-name separates parallel runs. Called
+  from a container, every folder used must be mounted under the same path as
+  on the host. See docs/example-scenario-execution.md.
 
 Examples:
   %(prog)s -c examples/scenario-execution/example.json
@@ -1229,6 +1245,8 @@ Examples:
   %(prog)s -c CONFIG -d scenarios \\
     -f '*synthetic*.xosc'
   %(prog)s -o -t 0 -c CONFIG
+  %(prog)s -b --import -c CONFIG --scenario /data/scenario.xosc \\
+    --output-dir /data/sim_run --bag-name sim_001 --project-name resimulation
 """,
     )
     parser.add_argument(
