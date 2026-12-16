@@ -136,7 +136,7 @@ examples/scenario-execution/scenario-data/<scenario-name>__<YYYYMMDDTHHMMSSZ>/
 ├── environment.json  # effective JSON and runner-derived environment
 ├── compose.log       # complete Docker Compose output
 ├── scenario.log      # scenario-runner output and evaluation
-├── runner/           # result file of the scenario runner (JSON, all criteria)
+├── runner/           # result file of the scenario runner (JSON, all criteria), empty if the scenario has no criteria
 ├── bags/             # ROS bags, when a bag-recorder service is enabled
 └── op/               # Omega-Prime output created with -o
 ```
