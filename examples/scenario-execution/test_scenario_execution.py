@@ -17,7 +17,7 @@ SPEC.loader.exec_module(se)
 
 PROFILES = "carla,no-environment,automated-testing,no-perception,planning"
 NEW_NAMES = ("BAG_NAME",)
-RUNNER_FILE = "scenario-generation_rts2026-12-15-14-14-00.json"
+RUNNER_FILE = "aachen_campus_scenario_3-4_2_12026-12-16-16-45-09.json"
 
 
 def criterion(name: str, success: bool, optional: bool = False) -> dict:
@@ -33,7 +33,7 @@ def criterion(name: str, success: bool, optional: bool = False) -> dict:
 
 
 PASSED = [criterion("CollisionTest", True), criterion("RunningRedLightTest", True)]
-RUNNER_PASSED = {"scenario": "scenario-generation", "success": True, "criteria": PASSED}
+RUNNER_PASSED = {"scenario": "aachen_campus_scenario_3-4_2_1", "success": True, "criteria": PASSED}
 
 
 def parse(*argv: str):
@@ -97,12 +97,12 @@ class ParseArgsTest(unittest.TestCase):
             "--scenario", "scenarios/x.xosc",
             "--output-dir", "/data/run",
             "--bag-name", "sim_1",
-            "--project-name", "rec2scenario",
+            "--project-name", "scenario-run",
         )
         self.assertEqual(args.scenario, "scenarios/x.xosc")
         self.assertEqual(args.output_dir, "/data/run")
         self.assertEqual(args.bag_name, "sim_1")
-        self.assertEqual(args.project_name, "rec2scenario")
+        self.assertEqual(args.project_name, "scenario-run")
 
     def test_bag_name_with_op_conversion(self):
         self.assertEqual(parse("-c", "c.json", "-o", "--bag-name", "b").bag_name, "b")
@@ -147,27 +147,27 @@ class ComposeCommandTest(TempRootTest):
         self.assertEqual(make_executor().compose_command(), list(se.COMPOSE_COMMAND))
 
     def test_with_project_name(self):
-        executor = make_executor("--project-name", "rec2scenario")
+        executor = make_executor("--project-name", "scenario-run")
         self.assertEqual(
             executor.compose_command(),
-            [*se.COMPOSE_COMMAND, "-p", "rec2scenario"],
+            [*se.COMPOSE_COMMAND, "-p", "scenario-run"],
         )
 
     def test_compose_calls_use_project_name(self):
-        executor = make_executor("--project-name", "rec2scenario")
+        executor = make_executor("--project-name", "scenario-run")
         with mock.patch.object(se, "run_command") as run_command:
             executor.cleanup_containers({}, "label")
         commands = [call.args[0] for call in run_command.call_args_list]
         self.assertEqual(
             commands,
             [
-                [*se.COMPOSE_COMMAND, "-p", "rec2scenario", "kill"],
-                [*se.COMPOSE_COMMAND, "-p", "rec2scenario", "down"],
+                [*se.COMPOSE_COMMAND, "-p", "scenario-run", "kill"],
+                [*se.COMPOSE_COMMAND, "-p", "scenario-run", "down"],
             ],
         )
 
     def test_up_uses_project_name(self):
-        executor = make_executor("--project-name", "rec2scenario")
+        executor = make_executor("--project-name", "scenario-run")
         process = mock.Mock()
         process.wait.return_value = 0
         with mock.patch.object(se.subprocess, "Popen", return_value=process) as popen:
@@ -177,7 +177,7 @@ class ComposeCommandTest(TempRootTest):
         self.assertEqual(return_code, 0)
         self.assertEqual(
             popen.call_args.args[0][: len(se.COMPOSE_COMMAND) + 3],
-            [*se.COMPOSE_COMMAND, "-p", "rec2scenario", "up"],
+            [*se.COMPOSE_COMMAND, "-p", "scenario-run", "up"],
         )
 
     def test_compose_log_path_in_log(self):
@@ -591,7 +591,7 @@ class CriteriaStatusTest(ScenarioRunTest):
 
     def run_with(self, criteria, up=1, **kwargs):
         """Run once with a runner file that lists criteria; return (result, raised)."""
-        payload = {"scenario": "scenario-generation", "success": False, "criteria": criteria}
+        payload = {"scenario": "aachen_campus_scenario_3-4_2_1", "success": False, "criteria": criteria}
         result, _, raised, _ = self.run_scenario(
             "--scenario", "scenarios/x.xosc", "--output-dir", "out",
             up=up, runner_payload=payload, **kwargs,
@@ -720,7 +720,7 @@ class ImportResultTest(ScenarioRunTest):
         (folder / "import.json").write_text("{}\n", encoding="utf-8")
         return imported, {
             "directory": f"scenario/{scenario_file.stem}",
-            "actions": ["Renamed ego actor ego_45 to ego_vehicle"],
+            "actions": ["Renamed ego actor ego to ego_vehicle"],
             "warnings": [],
         }
 
@@ -736,7 +736,7 @@ class ImportResultTest(ScenarioRunTest):
             result["import"],
             {
                 "directory": "scenario/x",
-                "actions": ["Renamed ego actor ego_45 to ego_vehicle"],
+                "actions": ["Renamed ego actor ego to ego_vehicle"],
                 "warnings": [],
             },
         )
@@ -786,7 +786,7 @@ class ImportScenarioTest(TempRootTest):
         self.addCleanup(patcher.stop)
         self.run_folder = self.root / "out"
         self.run_folder.mkdir()
-        self.source = self.scenario("scenario_61a68987_000.xosc")
+        self.source = self.scenario("scenario_001.xosc")
         self.executor = make_executor("--scenario", "x.xosc", "--import")
 
     def call(self, returncode=0, payload=None, stdout=None, create=True):
@@ -794,15 +794,15 @@ class ImportScenarioTest(TempRootTest):
 
         Returns (result of import_scenario or raised exception, checker command).
         """
-        imported = self.run_folder / "scenario" / "scenario_61a68987_000"
+        imported = self.run_folder / "scenario" / "scenario_001"
         if create:
             imported.mkdir(parents=True)
-            (imported / "scenario_61a68987_000.xosc").write_text("x", encoding="utf-8")
+            (imported / "scenario_001.xosc").write_text("x", encoding="utf-8")
         if payload is None:
             payload = {
                 "valid": True,
-                "directory": "out/scenario/scenario_61a68987_000",
-                "scenario_file": "out/scenario/scenario_61a68987_000/scenario_61a68987_000.xosc",
+                "directory": "out/scenario/scenario_001",
+                "scenario_file": "out/scenario/scenario_001/scenario_001.xosc",
                 "actions": ["Added RosRouteController to ego_vehicle"],
                 "warnings": ["No ego AssignRouteAction event found"],
             }
@@ -823,19 +823,19 @@ class ImportScenarioTest(TempRootTest):
             [
                 "import", str(self.source),
                 "--output-root", str(self.run_folder / "scenario"),
-                "--name", "scenario_61a68987_000",
+                "--name", "scenario_001",
                 "--repo-root", str(self.root),
                 "--json",
             ],
         )
         self.assertEqual(
             imported,
-            self.run_folder / "scenario/scenario_61a68987_000/scenario_61a68987_000.xosc",
+            self.run_folder / "scenario/scenario_001/scenario_001.xosc",
         )
         self.assertEqual(
             record,
             {
-                "directory": "scenario/scenario_61a68987_000",
+                "directory": "scenario/scenario_001",
                 "actions": ["Added RosRouteController to ego_vehicle"],
                 "warnings": ["No ego AssignRouteAction event found"],
             },
@@ -844,7 +844,7 @@ class ImportScenarioTest(TempRootTest):
 
     def test_absolute_path_from_checker(self):
         absolute = (
-            self.run_folder / "scenario/scenario_61a68987_000/scenario_61a68987_000.xosc"
+            self.run_folder / "scenario/scenario_001/scenario_001.xosc"
         )
         payload = {"valid": True, "scenario_file": str(absolute), "warnings": []}
         (imported, _), _ = self.call(payload=payload)
@@ -869,7 +869,7 @@ class ImportScenarioTest(TempRootTest):
     def test_imported_file_missing(self):
         payload = {
             "valid": True,
-            "scenario_file": "out/scenario/scenario_61a68987_000/scenario_61a68987_000.xosc",
+            "scenario_file": "out/scenario/scenario_001/scenario_001.xosc",
             "warnings": [],
         }
         error, _ = self.call(payload=payload, create=False)

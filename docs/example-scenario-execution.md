@@ -153,7 +153,7 @@ Other tools can run exactly one scenario into a folder of their choice and read 
   --scenario scenarios/scenario-generator/campus_following.xosc \
   --output-dir ../runs/campus_following \
   --bag-name campus_following_001 \
-  --project-name resimulation
+  --project-name scenario-run
 ```
 
 | Option | Effect |

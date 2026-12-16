@@ -1246,7 +1246,7 @@ Examples:
     -f '*synthetic*.xosc'
   %(prog)s -o -t 0 -c CONFIG
   %(prog)s -b --import -c CONFIG --scenario /data/scenario.xosc \\
-    --output-dir /data/sim_run --bag-name sim_001 --project-name resimulation
+    --output-dir /data/run_001 --bag-name bag_001 --project-name scenario-run
 """,
     )
     parser.add_argument(
